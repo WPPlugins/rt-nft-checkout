@@ -89,7 +89,10 @@ class RTNFCH_GATEWAY extends WC_Payment_Gateway_CC
 			2
 		);
 
-		add_action('woocommerce_thankyou_' . $this->id, [$this, 'rtnfch_thankyou_payment_link_notice']);
+		// BANK-1165: before_thankyou runs at the top of both the classic
+		// thank-you template and the block theme's Order confirmation block, so
+		// the voucher page leads the page instead of sitting under WooCommerce's.
+		add_action('woocommerce_before_thankyou', [$this, 'rtnfch_thankyou_payment_link_notice']);
 
 	}
 
@@ -830,6 +833,14 @@ class RTNFCH_GATEWAY extends WC_Payment_Gateway_CC
 				],
 			],
 
+			'skip_voucher_page' => [
+				'title'       => __('Skip voucher page', 'rt-nft-checkout'),
+				'label'       => __('Send shoppers straight to the card payment after checkout', 'rt-nft-checkout'),
+				'type'        => 'checkbox',
+				'description' => __('Off: shoppers see the voucher page with a CLICK HERE button. On: they go straight to the card payment page. The voucher email is sent either way.', 'rt-nft-checkout'),
+				'default'     => 'no',
+			],
+
 			'show_consent_checkbox' => [
 				'title'       => __('Consent tick box', 'rt-nft-checkout'),
 				'label'       => __('Ask shoppers to agree before paying', 'rt-nft-checkout'),
@@ -1221,7 +1232,14 @@ class RTNFCH_GATEWAY extends WC_Payment_Gateway_CC
 				$order->update_status('pending', __('Waiting for the customer to pay with the link RT emailed them.', 'rt-nft-checkout'));
 			}
 
-			$voucher = $this->rtnfch_request_voucher_email($order);
+			// Placed again with the same total (refresh, back button, second
+			// click): the voucher RT already emailed is still good, so show it
+			// again. No new reference, no second voucher or email.
+			$voucher = $this->rtnfch_reusable_voucher($order);
+			$reused  = null !== $voucher;
+			if (!$reused) {
+				$voucher = $this->rtnfch_request_voucher_email($order);
+			}
 
 			if (!$voucher['success']) {
 				delete_transient($active_lock_key);
@@ -1242,17 +1260,16 @@ class RTNFCH_GATEWAY extends WC_Payment_Gateway_CC
 				);
 			}
 
-			$purchase_url = esc_url_raw((string) ($voucher['data']['purchase_url'] ?? ''), ['https', 'http']);
 			// Unsigned /voucher/redeem/ URLs cause 410 "Voucher unavailable" on the server.
-			if (false !== strpos($purchase_url, '/voucher/redeem/') && false === strpos($purchase_url, 'signature=')) {
-				$purchase_url = '';
-			}
+			$purchase_url = rtnfch_voucher_link($voucher['data']['purchase_url'] ?? '');
 			$voucher['data']['purchase_url'] = $purchase_url;
 
-			$this->rtnfch_record_voucher_sent($order, $voucher['data']);
+			if (!$reused) {
+				$this->rtnfch_record_voucher_sent($order, $voucher['data']);
+			}
 
 			RTNFCH_Logger::info(
-				$log_prefix . ' Voucher email requested',
+				$log_prefix . ($reused ? ' Existing voucher shown again' : ' Voucher email requested'),
 				[
 					'order_id'  => $order_id,
 					'reference' => $voucher['data']['reference'] ?? null,
@@ -1280,12 +1297,22 @@ class RTNFCH_GATEWAY extends WC_Payment_Gateway_CC
 						// The email button's own link, so "Not receiving the email?
 						// Click here" opens exactly what the email would.
 						'purchase_url' => $purchase_url,
+						// BANK-1165: the Resend voucher button posts to the order-received page.
+						'resend'       => rtnfch_resend_fields($order),
 					],
 				],
 				200,
 				$order_id
 			);
 			$response['redirect'] = $order->get_checkout_order_received_url();
+
+			// "Skip voucher page": straight to the voucher link the email carries.
+			// Same voucher, same order: opening it again reuses its payment link.
+			// The email is still sent (it is the same /voucher/send call).
+			if ($purchase_url !== '' && rtnfch_skip_voucher_page()) {
+				$response['redirect'] = $purchase_url;
+				unset($response['data']['order_received']);
+			}
 
 			return $response;
 
@@ -1682,6 +1709,56 @@ class RTNFCH_GATEWAY extends WC_Payment_Gateway_CC
 	}
 
 	/**
+	 * The voucher already emailed for this order, when it can be shown again:
+	 * same total and currency, a link on file, and no failed, expired or
+	 * cancelled payment since it was sent. Otherwise null, and a new voucher
+	 * is asked for (a changed total gets a new reference; RT expires the old link).
+	 *
+	 * @param WC_Order $order Order being paid.
+	 * @return array|null Same shape as rtnfch_request_voucher_email().
+	 */
+	private function rtnfch_reusable_voucher($order) {
+
+		$reference = (string) $order->get_meta('_rtnfch_voucher_reference', true);
+		$link      = rtnfch_voucher_link($order->get_meta('_rtnfch_voucher_purchase_url', true));
+
+		// No age limit: RT's voucher links are signed with no deadline and RT
+		// mints a fresh payment link behind them when the old one has expired
+		// (rt-app-payment-backend wordpress_api/vouchers.py purchase_url(),
+		// voucher_redemption.py needs_fresh_link()).
+		if ($reference === '' || $link === '' || (string) $order->get_meta('_rtnfch_voucher_total', true) !== $this->rtnfch_voucher_total($order)) {
+			return null;
+		}
+
+		$attempt = preg_match('/-(\d+)$/', $reference, $m) ? (int) $m[1] : 1;
+		if ($this->rtnfch_failed_attempts($order) >= $attempt) {
+			return null;
+		}
+
+		return [
+			'success' => true,
+			'message' => __('We already emailed you the link to pay for this order.', 'rt-nft-checkout'),
+			'data'    => [
+				'reference'    => $reference,
+				'voucher_id'   => (string) $order->get_meta('_rtnfch_voucher_id', true),
+				'purchase_url' => $link,
+			],
+		];
+	}
+
+	/**
+	 * What a voucher was raised for: total, currency and the address it was
+	 * emailed to, e.g. "90.00 USD buyer@example.com". A corrected email or a
+	 * changed total needs a new voucher.
+	 *
+	 * @param WC_Order $order Order.
+	 * @return string
+	 */
+	private function rtnfch_voucher_total($order) {
+		return number_format((float) $order->get_total(), 2, '.', '') . ' ' . $order->get_currency() . ' ' . strtolower(trim((string) $order->get_billing_email()));
+	}
+
+	/**
 	 * Voucher reference for the attempt about to be made.
 	 *
 	 * When retrying after a failed, expired, or cancelled payment, we ensure a new
@@ -1879,7 +1956,12 @@ class RTNFCH_GATEWAY extends WC_Payment_Gateway_CC
 		$link = esc_url_raw((string) ($voucher['purchase_url'] ?? ''), ['https', 'http']);
 		if ('' !== $link) {
 			$order->update_meta_data('_rtnfch_voucher_purchase_url', $link);
+		} else {
+			$order->delete_meta_data('_rtnfch_voucher_purchase_url');
 		}
+
+		// What this voucher is for, so placing the order again can reuse it.
+		$order->update_meta_data('_rtnfch_voucher_total', $this->rtnfch_voucher_total($order));
 
 		$order->add_order_note(
 			$reference !== ''
@@ -1919,25 +2001,94 @@ class RTNFCH_GATEWAY extends WC_Payment_Gateway_CC
 	}
 
 	/**
-	 * Remind the customer on the order-received page that payment happens via the emailed voucher.
+	 * BANK-1165: the "Almost done - check your email" page at the top of the
+	 * order-received page (classic template and block theme): order, items,
+	 * total, email, the DPRV voucher text and a Resend voucher button. Nothing
+	 * is asked of RT here.
 	 *
 	 * @param int $order_id Order ID.
 	 */
 	public function rtnfch_thankyou_payment_link_notice($order_id) {
 		$order = wc_get_order($order_id);
 
-		if (!$order || !$order->has_status('pending') || !$order->get_meta('_rtnfch_voucher_emailed_at')) {
+		if (!rtnfch_is_gateway_order($order) || !$order->has_status('pending') || !$order->get_meta('_rtnfch_voucher_emailed_at')) {
 			return;
 		}
 
-		printf(
-			'<p class="rt-nft-checkout-thankyou-email-notice">%s</p>',
-			sprintf(
-				/* translators: %s: masked customer email address */
-				esc_html__('Almost done — check your email (%s) and open the link to pay by card. Your order is saved until you finish.', 'rt-nft-checkout'),
-				'<strong>' . esc_html($this->rtnfch_mask_email($order->get_billing_email())) . '</strong>'
-			)
-		);
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- display only: which resend message to show.
+		$status = isset($_GET['rtnfch_resent']) ? sanitize_key(wp_unslash($_GET['rtnfch_resent'])) : '';
+
+		// Escaped inside rtnfch_order_received_html().
+		// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
+		echo rtnfch_order_received_html([
+			'order_number' => $order->get_order_number(),
+			'email'        => $order->get_billing_email(),
+			'items'        => $this->rtnfch_get_summary_rows($order),
+			'amount_due'   => $this->rtnfch_plain_price($order->get_total(), $order),
+			'site_name'    => wp_specialchars_decode(get_bloginfo('name'), ENT_QUOTES),
+			'purchase_url' => rtnfch_voucher_link($order->get_meta('_rtnfch_voucher_purchase_url')),
+			'resend'       => rtnfch_resend_fields($order),
+			'status'       => $status,
+		]);
+	}
+
+	/**
+	 * BANK-1165: email the customer the voucher already raised for this order
+	 * again. Same reference to RT's /voucher/send, which hands back the order's
+	 * one open voucher (no second voucher, no payment link: that is still made
+	 * only when the customer opens the email). One call, no /dailylimit, once
+	 * per 60 s per order.
+	 *
+	 * @param WC_Order $order Order.
+	 * @return string sent | wait | expired | failed
+	 */
+	public function rtnfch_resend_voucher($order) {
+		if (!rtnfch_is_gateway_order($order) || !$order->has_status('pending') || null === $this->rtnfch_reusable_voucher($order)) {
+			return 'expired';
+		}
+
+		$lock = 'rtnfch_resend_' . $order->get_id();
+		if (get_transient($lock)) {
+			return 'wait';
+		}
+		set_transient($lock, time(), MINUTE_IN_SECONDS);
+
+		// The account that raised the voucher; RT keeps one voucher per order per account.
+		$account = rtnfch_get_order_account($order);
+		if (!$account) {
+			return 'failed';
+		}
+
+		$data = $this->rtnfch_prepare_payment_data($order, $account['public_key']);
+		if (!is_array($data) || ($data['result'] ?? '') === 'fail') {
+			return 'failed';
+		}
+		$data['reference'] = (string) $order->get_meta('_rtnfch_voucher_reference', true);
+		$data['items']     = $this->rtnfch_get_voucher_items($order);
+
+		$raw      = wp_json_encode($data);
+		$response = wp_remote_post(esc_url_raw($this->get_api_url('/voucher/send')), [
+			'method'    => 'POST',
+			'timeout'   => 20,
+			'body'      => $raw,
+			'headers'   => rtnfch_signed_headers($account['public_key'], $account['secret_key'], $raw),
+			'sslverify' => true,
+		]);
+		$body = is_wp_error($response) ? [] : json_decode(wp_remote_retrieve_body($response), true);
+
+		if (!is_array($body) || ($body['status'] ?? '') !== 'success') {
+			RTNFCH_Logger::warning('[Order #' . $order->get_id() . '] Voucher resend refused', ['response' => is_array($body) ? rtnfch_log_excerpt($body) : null]);
+			return 'failed';
+		}
+
+		$link = rtnfch_voucher_link($body['data']['purchase_url'] ?? '');
+		if ($link !== '') {
+			$order->update_meta_data('_rtnfch_voucher_purchase_url', $link);
+		}
+		$order->add_order_note(__('The customer asked for the payment email again. RT sent the same voucher again.', 'rt-nft-checkout'));
+		$order->save();
+
+		return 'sent';
 	}
 
 	private function is_block_checkout_request() {
@@ -2196,6 +2347,7 @@ class RTNFCH_GATEWAY extends WC_Payment_Gateway_CC
 				'rtnfch_loader' => $image_url,
 				'rtnfch_nonce'  => wp_create_nonce('rtnfch_payment'),
 				'payment_method' => $this->id,
+				'rt_host'        => RTNFCH_HOST,
 			]);
 		}
 	}

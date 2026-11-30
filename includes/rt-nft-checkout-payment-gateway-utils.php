@@ -1042,3 +1042,182 @@ function rtnfch_is_own_admin_screen($include_plugins_screen = true)
 	return $screen->id === 'woocommerce_page_wc-settings' && $section === RTNFCH_GATEWAY_ID;
 }
 
+
+/**
+ * The voucher email's own link, fit to show the customer: https, on RT's own
+ * host (the host of RTNFCH_API_BASE_URL), and a /voucher/redeem/ link only
+ * when it is signed (the server refuses unsigned ones with 410). Anything
+ * else is ''. assets/js/rt-nft-checkout.js safeLink() applies the same rule.
+ *
+ * @param string $url Link from RT's voucher answer.
+ * @return string
+ */
+function rtnfch_voucher_link($url)
+{
+	$url  = esc_url_raw((string) $url, ['https']);
+	$host = strtolower((string) wp_parse_url($url, PHP_URL_HOST));
+	if ($url === '' || strtolower((string) wp_parse_url($url, PHP_URL_SCHEME)) !== 'https' || $host === '' || $host !== strtolower((string) wp_parse_url(RTNFCH_API_BASE_URL, PHP_URL_HOST))) {
+		return '';
+	}
+	if (false !== strpos($url, '/voucher/redeem/') && false === strpos($url, 'signature=')) {
+		return '';
+	}
+	return $url;
+}
+
+/**
+ * Whether the merchant turned on "Skip voucher page": the customer goes
+ * straight to the voucher link after checkout. Off by default.
+ *
+ * @return bool
+ */
+function rtnfch_skip_voucher_page()
+{
+	$settings = rtnfch_get_settings();
+	return ($settings['skip_voucher_page'] ?? 'no') === 'yes';
+}
+
+/**
+ * The voucher page text shown after checkout (order-received page). Every
+ * value is escaped here; the CLICK HERE button is a plain link that opens
+ * the email's own voucher link in a new tab, so no popup blocker applies.
+ *
+ * Keep the wording in step with showOrderReceived() in assets/js/rt-nft-checkout.js.
+ *
+ * @param string $merchant Shop name.
+ * @param string $email    Customer email.
+ * @param string $link     Voucher link (already passed through rtnfch_voucher_link()).
+ * @return string HTML.
+ */
+function rtnfch_voucher_notice_html($merchant, $email, $link)
+{
+	$html = '<div class="rt-nft-checkout-dprv">';
+	$html .= '<p class="rt-nft-checkout-dprv__lead">' . esc_html__('As part of our secure checkout process, you will receive an email with a secure link to complete this transaction via the credit/debit card Digital Payment Redemption Voucher (DPRV) process along with an NFT confirmation. The voucher link will allow you to complete payment via a credit or debit card for your order.', 'rt-nft-checkout') . '</p>';
+
+	if ($link !== '') {
+		$html .= '<p class="rt-nft-checkout-dprv__wait">' . esc_html__("Didn't receive or prefer not to wait for the email?", 'rt-nft-checkout') . '</p>';
+		$html .= '<p class="rt-nft-checkout-dprv__action"><a class="button rt-nft-checkout-dprv__button" href="' . esc_url($link) . '" target="_blank" rel="noopener noreferrer">' . esc_html__('CLICK HERE', 'rt-nft-checkout') . '</a></p>';
+	}
+
+	$html .= '<ul class="rt-nft-checkout-dprv__points"><li><strong>' . esc_html__('Independent voucher & payment partner', 'rt-nft-checkout') . '</strong> — ' . sprintf(
+		/* translators: %s: shop name */
+		esc_html__('Your voucher and payment are completed via a separate, independent processing partner. That partner is neither hosted on, embedded in, nor otherwise associated with %s.', 'rt-nft-checkout'),
+		esc_html($merchant)
+	) . '</li></ul>';
+
+	$html .= '<p class="rt-nft-checkout-dprv__foot">' . sprintf(
+		/* translators: %s: customer email address */
+		esc_html__('No further action is needed here - check the inbox at %s for the DPRV email.', 'rt-nft-checkout'),
+		'<strong>' . esc_html($email) . '</strong>'
+	) . '</p>';
+
+	return $html . '</div>';
+}
+
+/**
+ * BANK-1165: what the Resend voucher button posts, so the request can be
+ * checked: order id, order key (the order-received URL's own key) and a nonce.
+ *
+ * @param WC_Order $order Order.
+ * @return array ['action' => url, 'order_id' => int, 'key' => string, 'nonce' => string]
+ */
+function rtnfch_resend_fields($order)
+{
+	return [
+		'action'   => $order->get_checkout_order_received_url(),
+		'order_id' => $order->get_id(),
+		'key'      => $order->get_order_key(),
+		'nonce'    => wp_create_nonce('rtnfch_resend_voucher_' . $order->get_id()),
+	];
+}
+
+/**
+ * BANK-1165: the "Almost done - check your email" page shown after checkout.
+ * Every value is escaped here. Keep it in step with showOrderReceived() in
+ * assets/js/rt-nft-checkout.js (the classic checkout's in-place panel).
+ *
+ * @param array $d order_number, email, items (label/value rows), amount_due,
+ *                 site_name, purchase_url, resend (rtnfch_resend_fields()), status.
+ * @return string HTML.
+ */
+function rtnfch_order_received_html(array $d)
+{
+	$row = function ($label, $value, $total = false) {
+		return '<div class="rt-nft-checkout-order-received__row' . ($total ? ' rt-nft-checkout-order-received__row--total' : '') . '"><span>' . esc_html($label) . '</span><span>' . esc_html($value) . '</span></div>';
+	};
+
+	$html  = '<div class="rt-nft-checkout-order-received rt-nft-checkout-order-received--page" role="status">';
+	$html .= '<h2 class="rt-nft-checkout-order-received__title">' . esc_html__('Almost done – check your email', 'rt-nft-checkout') . '</h2>';
+
+	$html .= '<div class="rt-nft-checkout-order-received__summary">';
+	$html .= $row(__('Order', 'rt-nft-checkout'), '#' . ($d['order_number'] ?? ''));
+	foreach ((array) ($d['items'] ?? []) as $item) {
+		$html .= $row($item['label'] ?? '', $item['value'] ?? '');
+	}
+	$html .= $row(__('Email', 'rt-nft-checkout'), $d['email'] ?? '');
+	$html .= $row(__('Total', 'rt-nft-checkout'), $d['amount_due'] ?? '', true);
+	$html .= '</div>';
+
+	$html .= rtnfch_voucher_notice_html($d['site_name'] ?? '', $d['email'] ?? '', $d['purchase_url'] ?? '');
+
+	$messages = [
+		'sent'    => __('We sent the email again. It can take a few minutes, so check your spam folder too.', 'rt-nft-checkout'),
+		'wait'    => __('We just sent it. Please wait a minute before asking again.', 'rt-nft-checkout'),
+		'expired' => __('This email can no longer be sent again. Go back to the shop and check out again.', 'rt-nft-checkout'),
+		'failed'  => __('We could not send the email again right now. Please try again in a minute.', 'rt-nft-checkout'),
+	];
+	$status = (string) ($d['status'] ?? '');
+	if (isset($messages[$status])) {
+		$html .= '<p class="rt-nft-checkout-order-received__resent">' . esc_html($messages[$status]) . '</p>';
+	}
+
+	$f = (array) ($d['resend'] ?? []);
+	if (!empty($f['action'])) {
+		$html .= '<form class="rt-nft-checkout-order-received__resend" method="post" action="' . esc_url($f['action']) . '">';
+		$html .= '<input type="hidden" name="rtnfch_resend_voucher" value="1">';
+		$html .= '<input type="hidden" name="order_id" value="' . esc_attr($f['order_id'] ?? '') . '">';
+		$html .= '<input type="hidden" name="key" value="' . esc_attr($f['key'] ?? '') . '">';
+		$html .= '<input type="hidden" name="rtnfch_resend_nonce" value="' . esc_attr($f['nonce'] ?? '') . '">';
+		$html .= '<span>' . esc_html__('No email yet?', 'rt-nft-checkout') . '</span> ';
+		$html .= '<button type="submit" class="button rt-nft-checkout-order-received__resend-button">' . esc_html__('Resend voucher', 'rt-nft-checkout') . '</button>';
+		$html .= '</form>';
+	}
+
+	return $html . '</div>';
+}
+
+/**
+ * BANK-1165: handle a Resend voucher click (POST to the order-received page).
+ * Checks the nonce and the order key, then asks the gateway to send the
+ * order's existing voucher again, and comes back to the same page with the
+ * result (?rtnfch_resent=sent|wait|expired|failed). Never creates an order or
+ * a payment link.
+ */
+function rtnfch_handle_resend_voucher_post()
+{
+	// phpcs:disable WordPress.Security.NonceVerification.Missing -- the nonce is verified below.
+	if (empty($_POST['rtnfch_resend_voucher'])) {
+		return;
+	}
+	$order_id = absint($_POST['order_id'] ?? 0);
+	$key      = sanitize_text_field(wp_unslash($_POST['key'] ?? ''));
+	$nonce    = sanitize_text_field(wp_unslash($_POST['rtnfch_resend_nonce'] ?? ''));
+	// phpcs:enable WordPress.Security.NonceVerification.Missing
+
+	$order = wc_get_order($order_id);
+	if (!rtnfch_is_gateway_order($order) || $key === '' || !hash_equals((string) $order->get_order_key(), $key)) {
+		return;
+	}
+
+	$status = 'failed';
+	if (wp_verify_nonce($nonce, 'rtnfch_resend_voucher_' . $order_id)) {
+		$gateways = WC()->payment_gateways()->payment_gateways();
+		$gateway  = $gateways[RTNFCH_GATEWAY_ID] ?? null;
+		if ($gateway && method_exists($gateway, 'rtnfch_resend_voucher')) {
+			$status = $gateway->rtnfch_resend_voucher($order);
+		}
+	}
+
+	wp_safe_redirect(add_query_arg(['rtnfch_resent' => $status], $order->get_checkout_order_received_url()));
+	exit;
+}

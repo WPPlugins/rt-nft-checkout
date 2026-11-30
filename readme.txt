@@ -2,11 +2,11 @@
 Contributors: rtapp
 Tags: woocommerce, payment gateway, card payments, credit card, checkout
 Requires at least: 6.2
-Tested up to: 7.1
+Tested up to: 7.2
 Requires PHP: 8.0
 WC requires at least: 6.5.4
 WC tested up to: 11.3
-Stable tag: 1.0.7
+Stable tag: 1.0.10
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -69,6 +69,21 @@ Yes. Turn on sandbox mode and enter the sandbox keys from your RT dashboard. No 
 
 == Changelog ==
 
+= 1.0.10 =
+* After checkout, shoppers see the "Almost done – check your email" page at the top of the order page, with the order, total, email and voucher steps, in block and classic checkouts and block themes.
+* New "Resend voucher" button: sends the same payment email again (once a minute at most). No new order or payment link.
+
+= 1.0.9 =
+* Tested with WordPress 7.2 and WooCommerce 11.3.
+* Settings page no longer uses the jQuery function that jQuery 4 removes.
+
+= 1.0.8 =
+* A payment message from RT and a status check arriving at the same moment can no longer mark an order paid twice.
+* New wording on the page shoppers see after checkout, with a CLICK HERE button that opens the card payment straight away, without waiting for the email.
+* New setting "Skip voucher page": when on, shoppers go straight to the card payment after checkout. The email is still sent. Off by default.
+* Placing the same order again with the same total and email no longer sends a second payment email: the shopper sees the link already sent. A changed total or a corrected email gets a new one.
+* The order-received page is now built by the plugin on the server and shows the shopper's payment link (the CLICK HERE button) and full email address. Only https links on RT's own address are shown.
+
 = 1.0.7 =
 * Updated the plugin's web address in the plugin details.
 
@@ -109,6 +124,15 @@ Cancelled orders now show as cancelled in RT and their payment e-mail stops work
 * Initial release.
 
 == Upgrade Notice ==
+
+= 1.0.10 =
+Shoppers see the "Almost done – check your email" page after checkout, with a Resend voucher button.
+
+= 1.0.9 =
+Compatibility update for WordPress 7.2. No change to how payments work.
+
+= 1.0.8 =
+Prevents an order being marked paid twice. New after-checkout wording and an optional "Skip voucher page" setting (off by default).
 
 = 1.0.7 =
 No settings change.
